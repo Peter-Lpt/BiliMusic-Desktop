@@ -1,0 +1,23 @@
+[
+  {"volume":{"measured_i":-12.7,"measured_tp":0.8},"gainDb":-6.3},
+  {"volume":{"measured_i":-9.1,"measured_tp":3.8,"target_offset":-0.5},"gainDb":-9.9},
+  {"volume":{"measured_i":-15.5,"measured_tp":0.001},"gainDb":-3.5},
+  {"volume":{"measured_i":-5.3,"measured_tp":4.3},"gainDb":-13.7},
+  {"volume":{"measured_i":-21.7,"measured_tp":-7.1},"gainDb":2.7},
+  {"volume":{"measured_i":-23.9,"measured_tp":-11.1},"gainDb":4.9},
+  {"volume":{"measured_i":-26.5,"measured_tp":-10},"gainDb":6},
+  {"volume":{"measured_i":-19.9,"measured_tp":-4.6},"gainDb":0.9},
+  {"volume":{"measured_i":-24.8,"measured_tp":-4.3},"gainDb":2.3},
+  {"volume":{"measured_i":-19.5,"measured_tp":-12},"gainDb":0.5},
+  {"volume":{"measured_i":-26,"measured_tp":-2},"gainDb":0},
+  {"volume":{"measured_i":-30.3,"measured_tp":-0.7},"gainDb":0},
+  {"volume":{"measured_i":-19,"measured_tp":0},"gainDb":-1},
+  {"volume":{"measured_i":0,"measured_tp":1},"gainDb":-19},
+  {"volume":{"measured_i":-12},"gainDb":-7},
+  {"volume":{"measured_i":-30},"gainDb":0},
+  {"volume":{"measured_i":0.001,"measured_tp":0.001},"gainDb":0},
+  {"volume":{"measured_i":-12,"measured_tp":"bad"},"gainDb":-7},
+  {"volume":{"measured_i":-80},"gainDb":0},
+  {"volume":{"measured_i":"bad"},"gainDb":0},
+  {"volume":null,"gainDb":0}
+]
