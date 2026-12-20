@@ -221,6 +221,9 @@ impl Music {
                         "download",
                     ));
                 }
+                if offline {
+                    items.push(m(EditTrackText, "编辑歌曲信息", "pencil"));
+                }
                 if existing {
                     items.push(m(Export, "导出歌曲…", "arrow-right"));
                 }
@@ -249,7 +252,7 @@ impl Music {
             }
         }
     }
-    fn splice_queue(&mut self, tracks: Vec<Track>, next: bool) {
+    pub(super) fn splice_queue(&mut self, tracks: Vec<Track>, next: bool) {
         if tracks.is_empty() {
             return;
         }
@@ -285,7 +288,7 @@ impl Music {
                     Download => self.open_detail_download(track),
                     EditTrackText => self.begin_player_metadata(track, w, cx),
                     PickPlaylist => {
-                        self.adding = Some(track);
+                        self.adding = Some(vec![track]);
                         self.name = input::field(cx, "新歌单名称");
                     }
                     Lyrics => self.open_lyrics_panel(desktop::LyricsPanel::Sources),
@@ -302,7 +305,7 @@ impl Music {
                     match action {
                         Play => self.play(index),
                         PickPlaylist => {
-                            self.adding = Some(track);
+                            self.adding = Some(vec![track]);
                             self.name = input::field(cx, "新歌单名称");
                         }
                         Remove => self.remove_queue(index),
@@ -312,7 +315,7 @@ impl Music {
                         Next => self.splice_queue(vec![track], true),
                         Enqueue => self.splice_queue(vec![track], false),
                         Parts => self.lookup(track.bv, true),
-                        Download => self.download(track),
+                        Download => self.open_detail_download(track),
                         _ => {}
                     }
                 }
@@ -327,10 +330,11 @@ impl Music {
                     Parts => self.lookup(track.bv, true),
                     Description => self.open_intro(track),
                     PickPlaylist => {
-                        self.adding = Some(track);
+                        self.adding = Some(vec![track]);
                         self.name = input::field(cx, "新歌单名称");
                     }
-                    Download => self.download(track),
+                    Download => self.open_detail_download(track),
+                    EditTrackText => self.begin_player_metadata(track, w, cx),
                     Export => self.export_tracks(vec![track], cx),
                     Lyrics => {
                         self.go(desktop::DETAIL);
@@ -362,7 +366,7 @@ impl Music {
                 }
                 Download => {
                     if let Some(tracks) = self.library.playlists.get(&name).cloned() {
-                        self.enqueue_downloads(tracks);
+                        self.open_download_selection(tracks);
                     }
                 }
                 Rename => {
@@ -623,7 +627,12 @@ impl Music {
                 cx.notify();
             }))
         };
-        if let Some(track) = self.adding.as_ref() {
+        if let Some(selected) = self.adding.as_ref() {
+            let summary = if selected.len() == 1 {
+                selected[0].title.clone()
+            } else {
+                format!("已选 {} 首歌曲", selected.len())
+            };
             let mut list = col()
                 .id("add-dialog-songs")
                 .max_h(px(220.))
@@ -634,11 +643,13 @@ impl Music {
                         .justify_start()
                         .bg(rgb(p.raised))
                         .on_click(cx.listener(|m, _, _, cx| {
-                            if let Some(track) = m.adding.take() {
-                                if !m.library.likes.iter().any(|t| t.same(&track)) {
-                                    m.like(track);
-                                }
-                                m.notice = "已收藏到「我喜欢」".into();
+                            if let Some(selected) = m.adding.take() {
+                                let count = crate::music::append_unique_tracks(
+                                    &mut m.library.likes,
+                                    selected,
+                                );
+                                m.notice = format!("已加入「我喜欢」· {count} 首");
+                                m.save();
                             }
                             cx.notify();
                         })),
@@ -655,7 +666,7 @@ impl Music {
             }
             let body = col()
                 .gap_3()
-                .child(small(track.title.clone(), p.muted))
+                .child(small(summary, p.muted))
                 .child(list)
                 .child(
                     row()
@@ -772,6 +783,50 @@ impl Music {
                 .gap_3()
                 .child(small(
                     format!("{} 首。本目录已有的同名文件不会被覆盖。", form.tracks.len()),
+                    p.muted,
+                ))
+                .child(small("导出格式", p.muted))
+                .child(
+                    row().gap_2().children(
+                        [
+                            (download_library::ExportFormat::Original, "原始 M4A"),
+                            (download_library::ExportFormat::Mp3, "转成 MP3"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (format, label))| {
+                            let enabled =
+                                !self.export_busy && (i == 0 || form.mp3_encoder.is_some());
+                            button(("export-format", i), label)
+                                .flex_1()
+                                .when(form.format == format, |d| {
+                                    d.bg(rgb(p.raised)).text_color(rgb(p.cyan))
+                                })
+                                .when(!enabled, |d| d.text_color(rgb(p.muted)))
+                                .on_click(cx.listener(move |m, _, _, cx| {
+                                    if !m.export_busy {
+                                        if let Some(f) = m
+                                            .export_form
+                                            .as_mut()
+                                            .filter(|f| i == 0 || f.mp3_encoder.is_some())
+                                        {
+                                            f.format = format;
+                                            f.feedback.clear();
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                        }),
+                    ),
+                )
+                .child(small(
+                    if form.mp3_encoder.is_none() {
+                        "M4A 是 AAC 音频。未找到 FFmpeg，暂不可导出 MP3。"
+                    } else if form.format == download_library::ExportFormat::Mp3 {
+                        "重新编码为 MP3，会有少量损失；原始文件不会改动。"
+                    } else {
+                        "直接复制原始 AAC 音频，不重新编码。"
+                    },
                     p.muted,
                 ))
                 .child(

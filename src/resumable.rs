@@ -184,15 +184,121 @@ fn failed(message: &str) -> TransferError {
     TransferError::Failed(message.into())
 }
 
+// Check the actual downloaded container, not just the HTTP MIME or suffix.
+pub fn validate_audio_m4a(path: &Path) -> Result<(), TransferError> {
+    use std::{
+        fs::File,
+        io::{Read, Seek, SeekFrom},
+    };
+
+    fn headers(file: &mut File, mut offset: u64, end: u64) -> io::Result<Vec<([u8; 4], u64, u64)>> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let mut result = Vec::new();
+        while offset < end {
+            if end - offset < 8 || result.len() >= 65_536 {
+                return Err(invalid());
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            let mut header = [0u8; 8];
+            file.read_exact(&mut header)?;
+            let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+            let kind = header[4..].try_into().unwrap();
+            let (size, head) = match size {
+                0 => (end - offset, 8),
+                1 => {
+                    file.read_exact(&mut header)?;
+                    (u64::from_be_bytes(header), 16)
+                }
+                n => (u64::from(n), 8),
+            };
+            if size < head || size > end - offset {
+                return Err(invalid());
+            }
+            result.push((kind, offset + head, offset + size));
+            offset += size;
+        }
+        Ok(result)
+    }
+
+    fn is_audio_only(path: &Path) -> io::Result<bool> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let top = headers(&mut file, 0, len)?;
+        if !top
+            .iter()
+            .any(|(kind, pos, end)| kind == b"ftyp" && end - pos >= 8)
+            || !top
+                .iter()
+                .any(|(kind, pos, end)| kind == b"mdat" && end > pos)
+        {
+            return Ok(false);
+        }
+        let mut sound = false;
+        for (_, start, end) in top.into_iter().filter(|(kind, ..)| kind == b"moov") {
+            for (_, start, end) in headers(&mut file, start, end)?
+                .into_iter()
+                .filter(|(k, ..)| k == b"trak")
+            {
+                for (_, start, end) in headers(&mut file, start, end)?
+                    .into_iter()
+                    .filter(|(k, ..)| k == b"mdia")
+                {
+                    for (_, start, end) in headers(&mut file, start, end)?
+                        .into_iter()
+                        .filter(|(k, ..)| k == b"hdlr")
+                    {
+                        if end - start < 12 {
+                            return Ok(false);
+                        }
+                        let mut handler = [0; 4];
+                        file.seek(SeekFrom::Start(start + 8))?;
+                        file.read_exact(&mut handler)?;
+                        if &handler == b"vide" {
+                            return Ok(false);
+                        }
+                        sound |= &handler == b"soun";
+                    }
+                }
+            }
+        }
+        Ok(sound)
+    }
+
+    match is_audio_only(path) {
+        Ok(true) => Ok(()),
+        _ => Err(failed("文件不是完整的纯音频 M4A；未覆盖现有文件")),
+    }
+}
+
+pub async fn transfer_m4a(
+    url: &str,
+    dest: &Path,
+    signal: &mut watch::Receiver<DownloadSignal>,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), TransferError> {
+    transfer_checked(url, dest, signal, progress, Some(validate_audio_m4a)).await
+}
+
 /// Downloads through a local playback relay. Never append unless its range,
 /// total and representation validator match the saved partial exactly.
+#[cfg(test)]
 pub async fn transfer(
     url: &str,
     dest: &Path,
     signal: &mut watch::Receiver<DownloadSignal>,
     progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(), TransferError> {
-    let result = transfer_inner(url, dest, signal, progress).await;
+    transfer_checked(url, dest, signal, progress, None).await
+}
+
+async fn transfer_checked(
+    url: &str,
+    dest: &Path,
+    signal: &mut watch::Receiver<DownloadSignal>,
+    progress: impl FnMut(u64, Option<u64>),
+    validate: Option<fn(&Path) -> Result<(), TransferError>>,
+) -> Result<(), TransferError> {
+    let result = transfer_inner(url, dest, signal, progress, validate).await;
     match &result {
         Ok(()) | Err(TransferError::Cancelled) => discard_partial(dest).await?,
         _ if partial_progress(dest).is_none() => discard_partial(dest).await?,
@@ -205,12 +311,13 @@ async fn transfer_inner(
     dest: &Path,
     signal: &mut watch::Receiver<DownloadSignal>,
     mut progress: impl FnMut(u64, Option<u64>),
+    validate: Option<fn(&Path) -> Result<(), TransferError>>,
 ) -> Result<(), TransferError> {
     if let Some(error) = change(signal) {
         return Err(error);
     }
     if fs::metadata(dest).await.is_ok_and(|m| m.is_file()) {
-        return Ok(());
+        return validate.map_or(Ok(()), |check| check(dest));
     }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).await.map_err(io_failure)?;
@@ -339,6 +446,19 @@ async fn transfer_inner(
     if count == 0 || total.is_some_and(|size| size != count) {
         return Err(failed("下载内容不完整，可重试"));
     }
+    if let Some(check) = validate {
+        let staged = part(dest);
+        let result = tokio::task::spawn_blocking(move || check(&staged))
+            .await
+            .map_err(|_| failed("无法校验下载文件"))?;
+        if let Err(error) = result {
+            discard_partial(dest).await?;
+            return Err(error);
+        }
+        if let Some(error) = change(signal) {
+            return Err(error);
+        }
+    }
     // The completed file becomes visible atomically without overwriting an
     // existing audio file. Both names are in the same directory.
     fs::hard_link(part(dest), dest).await.map_err(io_failure)?;
@@ -349,6 +469,118 @@ async fn transfer_inner(
 mod tests {
     use super::*;
     use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    #[test]
+    fn audio_validation_rejects_text_truncation_and_video() {
+        fn atom(typ: &[u8; 4], body: Vec<u8>) -> Vec<u8> {
+            [
+                (8u32 + body.len() as u32).to_be_bytes().to_vec(),
+                typ.to_vec(),
+                body,
+            ]
+            .concat()
+        }
+        fn track(kind: &[u8; 4]) -> Vec<u8> {
+            atom(
+                b"trak",
+                atom(b"mdia", atom(b"hdlr", [vec![0; 8], kind.to_vec()].concat())),
+            )
+        }
+        let fixture = Fixture::new();
+        let path = fixture.dest();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = |tracks| {
+            [
+                atom(b"ftyp", b"M4A \0\0\0\0".to_vec()),
+                atom(b"moov", tracks),
+                atom(b"mdat", vec![42]),
+            ]
+            .concat()
+        };
+        let mut good = file(track(b"soun"));
+        std::fs::write(&path, &good).unwrap();
+        assert!(validate_audio_m4a(&path).is_ok());
+        good.pop();
+        for bad in [
+            good,
+            b"<html>service error</html>".to_vec(),
+            file([track(b"soun"), track(b"vide")].concat()),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(validate_audio_m4a(&path).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn download_writes_real_aac_m4a_and_refuses_text() {
+        let temp = Fixture::new();
+        let dest = temp.dest();
+        std::fs::create_dir_all(&temp.0).unwrap();
+        let sample_count = 22050u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + sample_count * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(22050u32.to_le_bytes());
+        wav.extend(44100u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((sample_count * 2).to_le_bytes());
+        wav.resize(44 + sample_count as usize * 2, 0);
+        let input = temp.0.join("fixture.wav");
+        let source = temp.0.join("source.m4a");
+        std::fs::write(&input, wav).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/afconvert")
+                .args(["-f", "m4af", "-d", "aac"])
+                .arg(&input)
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let audio = std::fs::read(&source).unwrap();
+        let data = audio.clone();
+        let origin = axum::Router::new()
+            .route(
+                "/song",
+                axum::routing::get(move || {
+                    let body = data.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/bad",
+                axum::routing::get(|| async { "<html>bad response</html>" }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, origin).await;
+        });
+        let (_source, mut receiver) = watch::channel(DownloadSignal::Run);
+        let mut progress = vec![];
+        transfer_m4a(&format!("{base}/song"), &dest, &mut receiver, |n, max| {
+            progress.push((n, max))
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress.first().unwrap().0, 0);
+        assert_eq!(progress.last().unwrap().0, audio.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), audio);
+        let invalid = temp.0.join("bad.m4a");
+        assert!(
+            transfer_m4a(&format!("{base}/bad"), &invalid, &mut receiver, |_, _| {})
+                .await
+                .is_err()
+        );
+        assert!(!invalid.exists() && !part(&invalid).exists());
+        server.abort();
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

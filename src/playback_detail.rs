@@ -165,7 +165,7 @@ pub(super) struct ImmersiveArt {
     pub(super) wash: Option<Arc<Image>>,
 }
 impl ImmersiveArt {
-    fn decode(bytes: Vec<u8>) -> Option<Self> {
+    pub(super) fn decode(bytes: Vec<u8>) -> Option<Self> {
         let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
         let ratio = decoded.width() as f32 / decoded.height().max(1) as f32;
         let wash = cover_wash(&bytes);
@@ -235,7 +235,14 @@ impl Music {
 
     pub(super) fn fixture_immersive(&mut self) {
         self.library.light = std::env::var_os("BM_IMMERSIVE_LIGHT").is_some();
-        let pixels = image::RgbaImage::from_fn(640, 360, |x, y| {
+        let width = if account::fixture_view().as_deref() == Some("home-art")
+            && std::env::var_os("BM_HOME_SQUARE").is_some()
+        {
+            360
+        } else {
+            640
+        };
+        let pixels = image::RgbaImage::from_fn(width, 360, |x, y| {
             let sky = y < 235;
             let wave = (f64::from(x) * 0.024).sin();
             let sun = (i64::from(x) - 397).pow(2) + (i64::from(y) - 121).pow(2) < 53_i64.pow(2);
@@ -262,7 +269,7 @@ impl Music {
         });
         let mut bytes = Vec::new();
         image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
-            .encode(pixels.as_raw(), 640, 360, image::ExtendedColorType::Rgba8)
+            .encode(pixels.as_raw(), width, 360, image::ExtendedColorType::Rgba8)
             .unwrap();
         let key = "fixture-immersive-art".to_owned();
         self.detail_covers

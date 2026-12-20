@@ -23,13 +23,55 @@ impl Drop for Stream {
 // Each playback owns a private range endpoint. AVPlayer can seek without
 // receiving Bilibili cookies or needing undocumented HTTP header options.
 pub async fn serve(source: PlaybackSource) -> Result<Stream, String> {
-    relay(source.audio_url, source.backup_urls, "audio/mp4", "m4a").await
+    relay(
+        source.audio_url,
+        source.backup_urls,
+        "audio/mp4",
+        "m4a",
+        false,
+    )
+    .await
 }
+/// Adapt a CDN's redundant full-body range header for GPUI downloads.
+pub async fn serve_download(source: PlaybackSource) -> Result<Stream, String> {
+    relay(
+        source.audio_url,
+        source.backup_urls,
+        "audio/mp4",
+        "m4a",
+        true,
+    )
+    .await
+}
+
+fn full_body_range(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+    fn only<'a>(h: &'a HeaderMap, key: axum::http::header::HeaderName) -> Option<&'a str> {
+        let mut values = h.get_all(key).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    }
+    if status != StatusCode::OK {
+        return None;
+    }
+    let (end, total) = only(headers, CONTENT_RANGE)?
+        .strip_prefix("bytes 0-")?
+        .split_once('/')?;
+    let (end, total) = (end.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
+    if end.checked_add(1) != Some(total)
+        || headers.contains_key(CONTENT_LENGTH)
+            && only(headers, CONTENT_LENGTH)?.parse::<u64>().ok() != Some(total)
+    {
+        return None;
+    }
+    Some(total)
+}
+
 async fn relay(
     primary: String,
     backups: Vec<String>,
     mime: &'static str,
     ext: &str,
+    normalize_for_download: bool,
 ) -> Result<Stream, String> {
     let client=reqwest::Client::builder().user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36")
         .no_gzip().no_brotli().no_deflate().no_zstd()
@@ -61,6 +103,9 @@ async fn relay(
                     {
                         continue;
                     }
+                    let full = normalize_for_download
+                        .then(|| full_body_range(res.status(), res.headers()))
+                        .flatten();
                     let mut out = Response::builder()
                         .status(res.status())
                         .header(CONTENT_TYPE, mime);
@@ -73,6 +118,9 @@ async fn relay(
                         DATE,
                         LAST_MODIFIED,
                     ] {
+                        if full.is_some() && (h == CONTENT_RANGE || h == CONTENT_LENGTH) {
+                            continue;
+                        }
                         if h == LAST_MODIFIED && !res.headers().contains_key(DATE) {
                             // Do not let a synthetic relay Date strengthen an origin timestamp.
                             continue;
@@ -80,6 +128,9 @@ async fn relay(
                         for v in res.headers().get_all(&h).iter() {
                             out = out.header(&h, v);
                         }
+                    }
+                    if let Some(length) = full {
+                        out = out.header(CONTENT_LENGTH, length.to_string());
                     }
                     return out
                         .body(Body::from_stream(res.bytes_stream()))
@@ -116,6 +167,35 @@ pub fn local(path: std::path::PathBuf) -> Result<Stream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_only_mathematically_complete_200_ranges() {
+        let cases = [
+            (
+                StatusCode::OK,
+                "bytes 0-4683077/4683078",
+                Some("4683078"),
+                Some(4683078),
+            ),
+            (StatusCode::OK, "bytes 0-3/4", None, Some(4)),
+            (StatusCode::OK, "bytes 0-2/4", Some("3"), None),
+            (StatusCode::OK, "bytes 1-3/4", Some("3"), None),
+            (StatusCode::OK, "bytes 0-3/4", Some("3"), None),
+            (StatusCode::PARTIAL_CONTENT, "bytes 0-3/4", Some("4"), None),
+        ];
+        for (status, range, length, expected) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_RANGE, range.parse().unwrap());
+            if let Some(length) = length {
+                headers.insert(CONTENT_LENGTH, length.parse().unwrap());
+            }
+            assert_eq!(
+                full_body_range(status, &headers),
+                expected,
+                "{status} {range}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn relay_preserves_if_range_validation_and_identity() {

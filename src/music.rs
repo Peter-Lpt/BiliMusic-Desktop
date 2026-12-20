@@ -29,6 +29,20 @@ impl Track {
     }
 }
 
+pub fn append_unique_tracks(
+    tracks: &mut Vec<Track>,
+    added: impl IntoIterator<Item = Track>,
+) -> usize {
+    let mut keys: std::collections::HashSet<_> = tracks.iter().map(Track::media_key).collect();
+    let old_count = tracks.len();
+    tracks.extend(
+        added
+            .into_iter()
+            .filter(|track| keys.insert(track.media_key())),
+    );
+    tracks.len() - old_count
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrackText {
     pub title: String,
@@ -131,6 +145,8 @@ pub struct Library {
     pub downloads: Vec<Track>,
     pub download_directory: Option<PathBuf>,
     pub download_locations: DownloadLocations,
+    pub download_quality: usize,
+    pub download_selections: std::collections::BTreeMap<String, u32>,
     pub suspended_downloads: Vec<Track>,
     pub queue: Vec<Track>,
     pub index: usize,
@@ -414,7 +430,11 @@ pub async fn search(
     number: u32,
 ) -> Result<(Vec<Track>, bool), String> {
     let page = api.search(q, number, 20).await.map_err(|e| e.to_string())?;
-    let more = number as u64 * 20 < page.total;
+    if page.page != number {
+        return Err("搜索接口返回了其它页，未更新当前结果".into());
+    }
+    let more =
+        !page.items.is_empty() && u64::from(page.page) * u64::from(page.page_size) < page.total;
     Ok((
         page.items
             .into_iter()
@@ -525,6 +545,7 @@ pub async fn download(
     let prior = audio_path(&locations, &track);
     let mapped = locations.get(&track.media_key());
     if prior.is_file() {
+        resumable::validate_audio_m4a(&prior).map_err(|error| Box::new((track.clone(), error)))?;
         resolved(track.clone(), prior.parent().unwrap().to_path_buf());
         return Ok(track);
     }
@@ -547,10 +568,10 @@ pub async fn download(
     resolved(track.clone(), directory);
     let relay = before_transfer(&mut signal, async {
         let src = api
-            .playback_source_with_quality(&track.bv, track.cid, quality)
+            .download_aac_source(&track.bv, track.cid, quality)
             .await
             .map_err(|e| e.to_string())?;
-        stream::serve(src).await
+        stream::serve_download(src).await
     })
     .await;
     let relay = match relay {
@@ -564,7 +585,7 @@ pub async fn download(
         }
         Err(error) => return Err(Box::new((track, error))),
     };
-    resumable::transfer(&relay.url, &dest, &mut signal, progress)
+    resumable::transfer_m4a(&relay.url, &dest, &mut signal, progress)
         .await
         .map_err(|error| Box::new((track.clone(), error)))?;
     Ok(track)

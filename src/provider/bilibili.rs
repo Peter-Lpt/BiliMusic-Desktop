@@ -1469,6 +1469,23 @@ impl BilibiliProvider {
             .map(|(source, _)| source)
     }
 
+    pub async fn download_aac_source(
+        &self,
+        bvid: &str,
+        cid: i64,
+        requested: u32,
+    ) -> Result<PlaybackSource, ProviderError> {
+        let dash = self.play_dash(bvid, cid, false).await?;
+        let stream = audio::audio_streams(&dash)
+            .filter(|s| {
+                s.codecs.to_ascii_lowercase().starts_with("mp4a")
+                    && (requested == 0 || s.id == requested)
+            })
+            .max_by_key(|s| s.bandwidth)
+            .ok_or(ProviderError::NoAudio)?;
+        Ok(Self::audio_source(stream.clone()))
+    }
+
     /// Uses the exact DASH response already needed to open the audio source.
     pub async fn playback_source_and_attenuation(
         &self,

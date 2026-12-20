@@ -97,7 +97,7 @@ impl Music {
     }
     pub(super) fn fixture_settings(&mut self) {
         self.go(SETTINGS);
-        self.settings_expanded = [true, false, false, true, true, true, true, true];
+        self.settings_expanded = [true; 8];
     }
     pub(super) fn fixture_list_divider(&mut self, cx: &mut Context<Self>) {
         let initial = self.library.list_dividers;
@@ -231,6 +231,9 @@ impl Music {
         }
     }
     pub fn go(&mut self, tab: usize) {
+        if self.tab != tab {
+            self.clear_library_view_tools();
+        }
         self.diagnostic_open = false;
         self.diagnostic_copied = false;
         self.shortcut_recording = None;
@@ -325,6 +328,7 @@ impl Music {
             return;
         }
         let (tab, key) = self.pages.pop().unwrap_or((HOME, String::new()));
+        self.clear_library_view_tools();
         self.tab = tab;
         self.playlist = key;
         if !self.library.playlists.contains_key(&self.playlist) {
@@ -383,27 +387,41 @@ impl Music {
             (HOME, "house"),
             (0, "compass"),
             (1, "library"),
-            (7, "download"),
-            (SETTINGS, "settings"),
+            (5, "list-music"),
+            (SETTINGS, "user-round"),
         ] {
-            let selected = self.tab == id || id == 1 && matches!(self.tab, 2..=6);
+            let selected = self.tab == id || id == 1 && matches!(self.tab, 2 | 6 | 7);
+            let caption = match id {
+                HOME => "此刻",
+                0 => "搜索",
+                1 => "音乐库",
+                5 => "收藏库",
+                _ => "我的",
+            };
             d = d.child(
-                row()
+                col()
                     .id(("nav", id))
-                    .size(px(42.))
+                    .size(px(48.))
+                    .items_center()
                     .justify_center()
+                    .gap_0p5()
                     .cursor_pointer()
                     .rounded_xl()
                     .when(selected, |d| {
-                        d.bg(rgba(0xff755c22))
+                        d.bg(rgba((p.cyan << 8) | 29))
                             .border_l_2()
-                            .border_color(rgb(p.accent))
+                            .border_color(rgb(p.cyan))
                     })
                     .hover(|s| s.bg(rgba(0x899db824)))
-                    .child(icon(name, 20., if selected { p.accent } else { p.muted }))
+                    .child(icon(name, 18., if selected { p.cyan } else { p.muted }))
+                    .child(
+                        small(caption, if selected { p.cyan } else { p.muted }).text_size(px(10.)),
+                    )
                     .on_click(cx.listener(move |m, _, w, cx| {
                         if id == 0 {
                             m.find(w, cx)
+                        } else if id == 5 {
+                            m.open_account();
                         } else {
                             m.go(id)
                         }
@@ -652,104 +670,232 @@ impl Music {
             )
     }
 }
+// Original artwork treats images wider than 1.2 as wide covers. Keep
+// the artwork's aspect within the layout slot instead of center-cropping.
+fn home_cover_geometry(viewport: f32, aspect: Option<f32>) -> (f32, f32, bool) {
+    let narrow = viewport <= 960.;
+    let wide = aspect.is_some_and(|r| r.is_finite() && r > 1.2);
+    let width = if wide {
+        if narrow {
+            ((viewport - 132.) * 0.35).clamp(104., 184.)
+        } else {
+            (viewport * 0.24).clamp(172., 255.)
+        }
+    } else if viewport <= 640. {
+        84.
+    } else if viewport <= 1000. {
+        120.
+    } else {
+        150.
+    };
+    (width, if wide { width * 9. / 16. } else { width }, wide)
+}
+
+#[cfg(test)]
+mod home_layout_tests {
+    use super::home_cover_geometry;
+    #[test]
+    fn home_cover_follows_original_aspect_and_breakpoint_rules() {
+        assert_eq!(home_cover_geometry(1280., Some(1.)), (150., 150., false));
+        assert_eq!(home_cover_geometry(1280., Some(1.2)), (150., 150., false));
+        assert_eq!(
+            home_cover_geometry(1280., Some(16. / 9.)),
+            (255., 143.4375, true)
+        );
+        assert_eq!(home_cover_geometry(850., Some(2.)), (184., 103.5, true));
+        assert_eq!(home_cover_geometry(850., Some(0.7)), (120., 120., false));
+        assert_eq!(home_cover_geometry(600., None), (84., 84., false));
+    }
+}
+
 impl Music {
-    fn home(&mut self, compact: bool, cx: &mut Context<Self>) -> Div {
+    fn home(&mut self, viewport: f32, compact: bool, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let current = self.queue.get(self.index).cloned();
         let active = self.active();
-        let art = self.cover(
-            current.as_ref().map_or("", |t| &t.cover),
-            if compact { 116. } else { 150. },
+        let cover = current.as_ref().map_or("", |t| t.cover.as_str());
+        self.prepare_immersive_art(cover);
+        let natural = self.detail_covers.get(cover).and_then(Option::as_ref);
+        let aspect = natural
+            .map(|a| a.ratio)
+            .or_else(|| self.cover_ratios.get(cover).copied());
+        let art_image = natural
+            .map(|a| a.image.clone())
+            .or_else(|| self.covers.get(cover).cloned());
+        let wash = natural
+            .and_then(|a| a.wash.clone())
+            .or_else(|| self.cover_washes.get(cover).cloned());
+        let (art_width, art_height, wide_art) = home_cover_geometry(viewport, aspect);
+        let stacked_action = wide_art && viewport <= 960.;
+        let summary = col()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(eyebrow(
+                if current.is_some() {
+                    "NOW PLAYING"
+                } else {
+                    "YOUR MUSIC SPACE"
+                },
+                p.accent,
+            ))
+            .child(
+                strong(
+                    current
+                        .as_ref()
+                        .map_or_else(|| "你的音乐，从这里开始".to_owned(), |t| t.title.clone()),
+                )
+                .text_size(px(if compact {
+                    25.
+                } else {
+                    (viewport * 0.03).clamp(25., 39.)
+                }))
+                .whitespace_normal()
+                .line_clamp(2),
+            )
+            .child(
+                label(current.as_ref().map_or_else(
+                    || "搜索 B 站音乐，收藏喜欢的分 P，整理自己的歌单。".to_owned(),
+                    |t| t.artist.clone(),
+                ))
+                .text_color(rgb(p.muted))
+                .text_size(px(13.)),
+            );
+        let action = row().child(
+            row()
+                .id("main-play")
+                .px_5()
+                .h(px(if compact { 38. } else { 44. }))
+                .rounded_lg()
+                .gap_2()
+                .cursor_pointer()
+                .bg(rgb(CORAL))
+                .text_color(rgb(0x07141a))
+                .hover(|d| d.bg(rgb(0xff927f)))
+                .child(icon(
+                    if active { "pause-fill" } else { "play-fill" },
+                    16.,
+                    0x07141a,
+                ))
+                .child(
+                    strong(if active {
+                        "暂停播放"
+                    } else if current.is_some() || !self.library.recent.is_empty() {
+                        "继续聆听"
+                    } else {
+                        "开始探索"
+                    })
+                    .text_size(px(if compact { 13. } else { 16. })),
+                )
+                .on_click(cx.listener(|m, _, w, cx| {
+                    if m.queue.is_empty() && m.library.recent.is_empty() {
+                        m.find(w, cx)
+                    } else if m.queue.is_empty() {
+                        m.play_from_view(0);
+                    } else {
+                        m.toggle_play()
+                    }
+                    cx.notify();
+                })),
         );
-        let hero = row()
+        let art = || {
+            div()
+                .id("art")
+                .flex_none()
+                .w(px(art_width))
+                .h(px(art_height))
+                .rounded(px(if compact { 12. } else { 15. }))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(p.line))
+                .bg(rgb(p.raised))
+                .shadow_lg()
+                .cursor_pointer()
+                .child(art_image.clone().map_or_else(
+                    || {
+                        img(self.illustration.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                    },
+                    |image| img(image).size_full().object_fit(ObjectFit::Contain),
+                ))
+                .when(
+                    account::fixture_view().as_deref() == Some("home-art"),
+                    |d| {
+                        d.child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    assert!((f32::from(bounds.size.width) - art_width).abs() <= 3.);
+                                    assert!(
+                                        (f32::from(bounds.size.height) - art_height).abs() <= 3.
+                                    );
+                                    static FIRST: std::sync::Once = std::sync::Once::new();
+                                    FIRST.call_once(|| eprintln!(
+                                        "fixture home artwork {:.1}x{:.1}, landscape={wide_art}",
+                                        art_width, art_height
+                                    ));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    },
+                )
+                .on_click(cx.listener(|m, _, _, cx| {
+                    m.go(DETAIL);
+                    cx.notify();
+                }))
+        };
+        let group = if stacked_action {
+            col()
+                .w_full()
+                .gap_3()
+                .child(row().gap_3().child(summary).child(art()))
+                .child(action)
+        } else {
+            row()
+                .w_full()
+                .gap_6()
+                .child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_3()
+                        .child(summary)
+                        .child(action),
+                )
+                .when(current.is_some(), |d| d.child(art()))
+        };
+        let hero = col()
+            .relative()
             .flex_none()
-            .h(px(if compact { 192. } else { 252. }))
-            .gap_6()
+            .justify_center()
+            .min_h(px(if compact { 184. } else { 250. }))
             .px(px(if compact { 22. } else { 38. }))
+            .py_4()
             .rounded(px(18.))
+            .overflow_hidden()
             .border_1()
             .border_color(rgb(p.line))
             .bg(gradient(p.hero, p.panel))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_3()
-                    .child(eyebrow(
-                        if current.is_some() {
-                            "NOW PLAYING"
-                        } else {
-                            "YOUR MUSIC SPACE"
-                        },
-                        p.accent,
-                    ))
-                    .child(
-                        strong(current.as_ref().map_or_else(
-                            || "你的音乐，从这里开始".to_owned(),
-                            |t| t.title.clone(),
-                        ))
-                        .text_size(px(if compact { 25. } else { 36. })),
-                    )
-                    .child(
-                        label(current.as_ref().map_or_else(
-                            || "搜索 B 站音乐，收藏喜欢的分 P，整理自己的歌单。".to_owned(),
-                            |t| t.artist.clone(),
-                        ))
-                        .text_color(rgb(p.muted))
-                        .text_size(px(13.)),
-                    )
-                    .child(
-                        row().mt_2().child(
-                            row()
-                                .id("main-play")
-                                .px_5()
-                                .h(px(44.))
-                                .rounded_lg()
-                                .gap_2()
-                                .cursor_pointer()
-                                .bg(rgb(CORAL))
-                                .text_color(rgb(0x07141a))
-                                .hover(|d| d.bg(rgb(0xff927f)))
-                                .child(icon(
-                                    if active { "pause-fill" } else { "play-fill" },
-                                    16.,
-                                    0x07141a,
-                                ))
-                                .child(
-                                    strong(if active {
-                                        "暂停播放"
-                                    } else if current.is_some() || !self.library.recent.is_empty() {
-                                        "继续聆听"
-                                    } else {
-                                        "开始探索"
-                                    })
-                                    .text_size(px(16.)),
-                                )
-                                .on_click(cx.listener(|m, _, w, cx| {
-                                    if m.queue.is_empty() && m.library.recent.is_empty() {
-                                        m.find(w, cx)
-                                    } else {
-                                        m.toggle_play()
-                                    }
-                                    cx.notify()
-                                })),
+            .when_some(wash, |d, wash| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(0.60))
+                        .child(
+                            img(wash)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .opacity(if self.light() { 0.15 } else { 0.24 }),
                         ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("art")
-                    .flex_none()
-                    .rounded_2xl()
-                    .overflow_hidden()
-                    .child(art)
-                    .when(current.is_some(), |s| {
-                        s.cursor_pointer().on_click(cx.listener(|m, _, _, cx| {
-                            m.go(DETAIL);
-                            cx.notify()
-                        }))
-                    }),
-            );
+                )
+            })
+            .child(group);
         let mut cards = row().flex_none();
         for (i, (name, desc, symbol, color)) in [
             ("探索音乐", "寻找下一首歌", "sparkles", p.accent),
@@ -841,7 +987,158 @@ impl Music {
             .child(small("时长", p.muted).w(px(60.)).text_right())
             .child(div().w(px(72.)))
     }
+    fn search_card_row(&mut self, i: usize, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let track = self.results[i].clone();
+        let menu = context_menu::Target::song(0, i, track.clone());
+        let for_parts = track.clone();
+        row()
+            .w_full()
+            .h(px(86.))
+            .gap_3()
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .hover(|d| d.bg(rgb(p.raised)))
+            .child(
+                div()
+                    .id(("search-play", i))
+                    .cursor_pointer()
+                    .child(self.cover_frame(&track.cover, 112., 63., ObjectFit::Contain))
+                    .on_click(cx.listener(move |m, _, _, cx| {
+                        m.play_from_view(i);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_2()
+                    .child(
+                        strong(track.title)
+                            .whitespace_normal()
+                            .line_clamp(2)
+                            .text_size(px(14.)),
+                    )
+                    .child(row().child(small(track.artist, p.muted)).child(small(
+                        if track.seconds > 0 {
+                            time(track.seconds)
+                        } else {
+                            String::new()
+                        },
+                        p.muted,
+                    ))),
+            )
+            .child(
+                tool(("search-parts", i), "list-video", p.muted)
+                    .tooltip(|_, cx| cx.new(|_| playback_detail::Tip("查看分 P")).into())
+                    .on_click(cx.listener(move |m, _, _, cx| {
+                        m.lookup(for_parts.bv.clone(), true);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                tool(("search-menu", i), "ellipsis", p.muted).on_click(cx.listener(
+                    move |m, e: &ClickEvent, w, cx| {
+                        m.show_context_menu(menu.clone(), e.position(), w, cx);
+                    },
+                )),
+            )
+    }
+
+    fn library_pick(&self, key: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let selected = self.library_selected.contains(&key);
+        button(
+            SharedString::from(format!("library-check-{key}")),
+            if selected { "✓" } else { "□" },
+        )
+        .w(px(34.))
+        .px_0()
+        .text_color(rgb(if selected { p.cyan } else { p.muted }))
+        .on_click(cx.listener(move |m, _, _, cx| {
+            if !m.library_selected.remove(&key) {
+                m.library_selected.insert(key.clone());
+            }
+            cx.notify();
+        }))
+    }
+
+    fn offline_track_card(&mut self, i: usize, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let track = self.list()[i].clone();
+        let key = track.media_key();
+        let size = std::fs::metadata(self.library.audio_path(&track))
+            .ok()
+            .filter(|info| info.is_file())
+            .map(|info| info.len());
+        let status = size.map_or("文件已丢失 · 可重新下载".into(), |n| {
+            format!("已下载 · M4A · {:.1} MB", n as f64 / 1_048_576.)
+        });
+        let menu = context_menu::Target::song(7, i, track.clone());
+        let picker = self.library_selecting;
+        let selected = self.library_selected.contains(&key);
+        row().w_full().h(px(68.)).pb_2().child(
+            row()
+                .w_full()
+                .h(px(60.))
+                .gap_3()
+                .px_3()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(p.line))
+                .bg(rgb(if selected { p.raised } else { p.panel }))
+                .when(picker, |d| d.child(self.library_pick(key, cx)))
+                .child(
+                    row()
+                        .size(px(34.))
+                        .rounded_lg()
+                        .justify_center()
+                        .bg(rgb(p.raised))
+                        .child(icon(
+                            if size.is_some() { "check" } else { "download" },
+                            16.,
+                            if size.is_some() { p.cyan } else { p.accent },
+                        )),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(strong(track.title).text_size(px(13.)))
+                        .child(small(status, p.muted)),
+                )
+                .when(!picker && size.is_some(), |d| {
+                    d.child(
+                        tool(("offline-play", i), "play", p.muted).on_click(cx.listener(
+                            move |m, _, _, cx| {
+                                m.play_from_view(i);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                })
+                .when(!picker, |d| {
+                    d.child(
+                        tool(("offline-menu", i), "ellipsis", p.muted).on_click(cx.listener(
+                            move |m, e: &ClickEvent, w, cx| {
+                                m.show_context_menu(menu.clone(), e.position(), w, cx);
+                            },
+                        )),
+                    )
+                }),
+        )
+    }
+
     fn track_row(&mut self, i: usize, wide: bool, cx: &mut Context<Self>) -> Div {
+        if self.tab == 0 {
+            return self.search_card_row(i, cx);
+        }
+        if self.tab == 7 {
+            return self.offline_track_card(i, cx);
+        }
         let p = self.palette();
         let t = self.list()[i].clone();
         let playing = self
@@ -855,6 +1152,25 @@ impl Music {
         let missing = self.tab == 7 && !self.library.audio_path(&t).is_file();
         let menu_target = context_menu::Target::song(self.tab, i, t.clone());
         let row_menu = menu_target.clone();
+        let cover = if self.tab == HOME {
+            let wide = self
+                .cover_ratios
+                .get(&t.cover)
+                .is_some_and(|&ratio| ratio > 1.2);
+            row()
+                .flex_none()
+                .w(px(48.))
+                .h(px(36.))
+                .justify_center()
+                .child(self.cover_frame(
+                    &t.cover,
+                    if wide { 48. } else { 36. },
+                    if wide { 27. } else { 36. },
+                    ObjectFit::Contain,
+                ))
+        } else {
+            self.cover(&t.cover, 34.)
+        };
         song_divider(row(), self.library.list_dividers, p.line)
             .w_full()
             .h(px(52.))
@@ -873,6 +1189,9 @@ impl Music {
                     m.show_context_menu(row_menu.clone(), e.position, w, cx);
                 }),
             )
+            .when(self.library_selecting && matches!(self.tab, 1 | 2), |d| {
+                d.child(self.library_pick(t.media_key(), cx))
+            })
             .child(
                 row()
                     .id(("song", i))
@@ -880,8 +1199,10 @@ impl Music {
                     .flex_1()
                     .gap_2()
                     .cursor_pointer()
-                    .child(small((i + 1).to_string(), muted).w(px(26.)).text_center())
-                    .child(self.cover(&t.cover, 34.))
+                    .when(!self.library_selecting || !matches!(self.tab, 1 | 2), |d| {
+                        d.child(small((i + 1).to_string(), muted).w(px(26.)).text_center())
+                    })
+                    .child(cover)
                     .child(strong(title).flex_1().min_w_0().text_size(px(13.)))
                     .when(missing, |d| d.child(small("文件已丢失", p.accent)))
                     .on_click(cx.listener(move |m, _, _, cx| {
@@ -915,7 +1236,7 @@ impl Music {
                     .child(
                         tool(("add", i), "folder-plus", p.muted).on_click(cx.listener(
                             move |m, _, _, cx| {
-                                m.adding = Some(item.clone());
+                                m.adding = Some(vec![item.clone()]);
                                 cx.notify()
                             },
                         )),
@@ -932,7 +1253,13 @@ impl Music {
     pub(super) fn slider(&self, volume: bool, ratio: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         self.slider_style(volume, ratio, false, cx)
     }
-    pub(super) fn slider_style(&self, volume: bool, ratio: f32, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn slider_style(
+        &self,
+        volume: bool,
+        ratio: f32,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let measure = bounds.clone();
         let set = move |m: &mut Music, x: Pixels, save: bool, cx: &mut Context<Self>| {
@@ -991,15 +1318,17 @@ impl Music {
                             .h_full()
                             .bg(rgb(p.cyan))
                             .rounded_full()
-                            .when(!compact || ratio > 0., |d| d.child(
-                                div()
-                                    .absolute()
-                                    .right(px(if compact { -2.5 } else { -5. }))
-                                    .top(px(if compact { -1.5 } else { -3.5 }))
-                                    .rounded_full()
-                                    .size(px(if compact { 5. } else { 10. }))
-                                    .bg(rgb(p.cyan)),
-                            )),
+                            .when(!compact || ratio > 0., |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(if compact { -2.5 } else { -5. }))
+                                        .top(px(if compact { -1.5 } else { -3.5 }))
+                                        .rounded_full()
+                                        .size(px(if compact { 5. } else { 10. }))
+                                        .bg(rgb(p.cyan)),
+                                )
+                            }),
                     ),
             )
             .on_mouse_down(
@@ -1540,6 +1869,43 @@ impl Music {
                     .child(small(description, p.muted)),
             )
     }
+    fn setting_choices(&self, choices: impl IntoIterator<Item = gpui::Stateful<Div>>) -> Div {
+        let p = self.palette();
+        row()
+            .w_full()
+            .min_w_0()
+            .p_1()
+            .gap_1()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.bg))
+            .children(choices)
+    }
+
+    fn setting_choice(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        title: impl Into<SharedString>,
+        selected: bool,
+    ) -> gpui::Stateful<Div> {
+        let p = self.palette();
+        row()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .h(px(34.))
+            .justify_center()
+            .px_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(p.raised)))
+            .when(selected, |d| d.bg(rgb(p.panel)).border_color(rgb(p.line)))
+            .child(small(title, if selected { p.ink } else { p.muted }))
+    }
+
     fn setting_disclosure(
         &self,
         id: usize,
@@ -1571,7 +1937,16 @@ impl Music {
                     })),
             )
             .when(open, |d| {
-                d.child(div().pl(px(75.)).pr_5().pb_5().child(details))
+                d.child(
+                    col()
+                        .id(("setting-body", id))
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(75.))
+                        .pr_5()
+                        .pb_5()
+                        .child(details),
+                )
             })
     }
     #[cfg(target_os = "macos")]
@@ -1598,14 +1973,12 @@ impl Music {
             col()
                 .gap_2()
                 .child(
-                    row().gap_2().children(
+                    self.setting_choices(
                         [("关闭", false), ("标准", true)]
                             .into_iter()
                             .enumerate()
                             .map(|(i, (label, value))| {
-                                button(("loudness-mode", i), label)
-                                    .bg(rgb(p.raised))
-                                    .text_color(rgb(if enabled == value { p.cyan } else { p.ink }))
+                                self.setting_choice(("loudness-mode", i), label, enabled == value)
                                     .on_click(cx.listener(move |m, _, _, cx| {
                                         if m.library.loudness_normalization != value {
                                             m.library.loudness_normalization = value;
@@ -1857,6 +2230,67 @@ impl Music {
                 })
             })
     }
+    fn settings_playback_controls(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        col()
+            .gap_3()
+            .child(small("播放速度", p.muted))
+            .child(
+                self.setting_choices(controls::SPEED.into_iter().enumerate().map(|(i, speed)| {
+                    self.setting_choice(
+                        ("settings-speed", i),
+                        format!("{speed}×"),
+                        self.library.speed == i,
+                    )
+                    .on_click(cx.listener(move |m, _, _, cx| {
+                        m.set_playback_speed(i);
+                        cx.notify();
+                    }))
+                })),
+            )
+            .child(small("定时暂停", p.muted))
+            .child(
+                self.setting_choices(controls::MINUTES.into_iter().enumerate().map(
+                    |(i, minutes)| {
+                        let text = if i == 0 {
+                            "关闭".into()
+                        } else {
+                            format!("{minutes} 分钟")
+                        };
+                        self.setting_choice(("settings-timer", i), text, self.sleep == i)
+                            .on_click(cx.listener(move |m, _, _, cx| {
+                                m.set_sleep_option(i);
+                                cx.notify();
+                            }))
+                    },
+                )),
+            )
+            .child(small("B 站字幕", p.muted))
+            .child(
+                self.setting_choices(
+                    [("关闭", false), ("开启", true)]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (text, enabled))| {
+                            self.setting_choice(
+                                ("settings-captions", i),
+                                text,
+                                self.captions == enabled,
+                            )
+                            .on_click(cx.listener(
+                                move |m, _, _, cx| {
+                                    if m.captions != enabled {
+                                        m.captions = enabled;
+                                        m.load_captions();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        }),
+                ),
+            )
+    }
+
     fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let themes = ["深色", "浅色", "跟随系统"];
@@ -1905,65 +2339,59 @@ impl Music {
                 ][theme],
                 p.muted,
             ));
-        let divider =
-            self.setting_disclosure(
-                7,
-                "list-ordered",
-                "列表分割线",
-                if self.library.list_dividers {
-                    "当前 显示"
-                } else {
-                    "当前 隐藏"
-                },
-                col()
-                    .gap_2()
-                    .child(
-                        row().gap_2().children(
-                            [("显示", true), ("隐藏", false)]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (label, value))| {
-                                    button(("list-divider", i), label)
-                                        .bg(rgb(p.raised))
-                                        .text_color(rgb(if self.library.list_dividers == value {
-                                            p.cyan
-                                        } else {
-                                            p.ink
-                                        }))
-                                        .on_click(cx.listener(move |m, _, _, cx| {
-                                            m.set_list_divider(value, cx)
-                                        }))
-                                }),
-                        ),
-                    )
-                    .child(small(
-                        "仅改变歌曲列表和播放队列的细线；卡片描边与播放栏顶边不受影响。",
-                        p.muted,
-                    )),
-                cx,
-            );
+        let divider = self.setting_disclosure(
+            7,
+            "list-ordered",
+            "列表分割线",
+            if self.library.list_dividers {
+                "当前 显示"
+            } else {
+                "当前 隐藏"
+            },
+            col()
+                .gap_2()
+                .child(
+                    self.setting_choices(
+                        [("显示", true), ("隐藏", false)]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (label, value))| {
+                                self.setting_choice(
+                                    ("list-divider", i),
+                                    label,
+                                    self.library.list_dividers == value,
+                                )
+                                .on_click(
+                                    cx.listener(move |m, _, _, cx| m.set_list_divider(value, cx)),
+                                )
+                            }),
+                    ),
+                )
+                .child(small(
+                    "仅改变歌曲列表和播放队列的细线；卡片描边与播放栏顶边不受影响。",
+                    p.muted,
+                )),
+            cx,
+        );
         let quality_names = controls::QUALITY_NAMES;
-        let quality_choices = row()
-            .gap_2()
-            .children(quality_names.into_iter().enumerate().map(|(i, title)| {
-                button(("quality", i), title)
-                    .flex_1()
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .when(i == self.library.quality, |d| {
-                        d.bg(rgb(p.raised))
-                            .border_color(rgb(p.cyan))
-                            .text_color(rgb(p.cyan))
-                    })
-                    .on_click(cx.listener(move |m, _, _, cx| {
-                        m.set_playback_quality(i);
-                        cx.notify();
-                    }))
-            }));
+        let quality_choices =
+            self.setting_choices(controls::QUALITY_NAMES.into_iter().enumerate().map(
+                |(i, title)| {
+                    self.setting_choice(("quality", i), title, i == self.library.quality)
+                        .on_click(cx.listener(move |m, _, _, cx| {
+                            m.set_playback_quality(i);
+                            cx.notify();
+                        }))
+                },
+            ));
         let account = self
             .setting_row(
                 "user-round",
-                "B 站账号",
+                if self.account.name.is_empty() {
+                    "登录 B 站账号"
+                } else {
+                    "B 站账号"
+                },
                 if self.account.name.is_empty() {
                     "扫码连接账号并浏览收藏夹".to_owned()
                 } else {
@@ -2035,7 +2463,7 @@ impl Music {
                 "captions",
                 "播放控制与字幕",
                 "倍速、定时暂停和 B 站字幕",
-                self.options(cx),
+                self.settings_playback_controls(cx),
                 cx,
             ),
         ];
@@ -2124,7 +2552,7 @@ impl Music {
                     .max_w(px(900.))
                     .mx_auto()
                     .gap(px(24.))
-                    .child(small("让音乐按你的习惯播放。", p.muted))
+                    .child(self.setting_section("账号", [div().child(account)]))
                     .child(self.setting_section(
                         "外观",
                         [
@@ -2140,14 +2568,12 @@ impl Music {
                         ],
                     ))
                     .child(self.setting_section("播放与歌词", playback))
-                    .child(self.setting_section(
-                        "音乐资料",
-                        [
-                            div().child(account),
-                            div().child(download),
-                            download_directory,
-                        ],
-                    ))
+                    .child(
+                        self.setting_section(
+                            "音乐资料",
+                            [div().child(download), download_directory],
+                        ),
+                    )
                     .child(
                         self.setting_section(
                             "关于 BiliMusic",
@@ -2176,6 +2602,141 @@ impl Music {
                     ),
             )
     }
+    fn library_view_tools(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let count = self.library_selected.len();
+        row()
+            .flex_none()
+            .gap_2()
+            .child(
+                button(
+                    "library-list-search",
+                    if self.library_filter_open {
+                        "收起搜索"
+                    } else {
+                        "搜索"
+                    },
+                )
+                .on_click(cx.listener(|m, _, w, cx| {
+                    m.library_filter_open = !m.library_filter_open;
+                    m.library_filter
+                        .update(cx, |field, cx| field.set_value("", cx));
+                    m.library_query.clear();
+                    m.library_selected.clear();
+                    m.apply_library_filter();
+                    if m.library_filter_open {
+                        w.focus(&m.library_filter.focus_handle(cx));
+                    }
+                    cx.notify();
+                })),
+            )
+            .when(self.library_filter_open, |d| {
+                d.child(
+                    div()
+                        .w(px(190.))
+                        .min_w_0()
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .rounded_lg()
+                        .px_2()
+                        .child(self.library_filter.clone()),
+                )
+            })
+            .when(matches!(self.tab, 1 | 2), |d| {
+                d.child(
+                    button(
+                        "library-sort",
+                        match self.library_sort {
+                            1 => "排序：歌名",
+                            2 => "排序：歌手",
+                            _ => "排序：默认",
+                        },
+                    )
+                    .on_click(cx.listener(|m, _, _, cx| {
+                        m.library_sort = (m.library_sort + 1) % 3;
+                        m.apply_library_filter();
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(
+                button(
+                    "library-multiselect",
+                    if self.library_selecting {
+                        "退出多选"
+                    } else {
+                        "多选"
+                    },
+                )
+                .on_click(cx.listener(|m, _, _, cx| {
+                    m.library_selecting = !m.library_selecting;
+                    m.library_selected.clear();
+                    cx.notify();
+                })),
+            )
+            .when(self.library_selecting, |d| {
+                d.child(small(format!("已选 {count} 首"), p.muted))
+            })
+            .when(self.library_selecting && count > 0, |d| {
+                d.child(
+                    button("library-selection-next", "下一首播放").on_click(cx.listener(
+                        |m, _, _, cx| {
+                            let tracks = m
+                                .checked_library_tracks()
+                                .into_iter()
+                                .filter(|t| m.tab != 7 || m.library.audio_path(t).is_file())
+                                .collect();
+                            m.splice_queue(tracks, true);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    button("library-selection-playlist", "加入歌单…").on_click(cx.listener(
+                        |m, _, _, cx| {
+                            let tracks = m.checked_library_tracks();
+                            if !tracks.is_empty() {
+                                m.adding = Some(tracks);
+                                m.name = input::field(cx, "新歌单名称");
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    button(
+                        "library-selection-file",
+                        if self.tab == 7 {
+                            "导出所选…"
+                        } else {
+                            "下载所选…"
+                        },
+                    )
+                    .bg(rgb(p.raised))
+                    .on_click(cx.listener(|m, _, _, cx| {
+                        let tracks = m.checked_library_tracks();
+                        if m.tab == 7 {
+                            m.export_tracks(tracks, cx);
+                        } else {
+                            m.open_download_selection(tracks);
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .child(div().flex_1())
+            .when(!self.library_selecting && !self.list().is_empty(), |d| {
+                d.child(
+                    button("library-play-visible", "播放全部")
+                        .bg(rgb(p.raised))
+                        .on_click(cx.listener(|m, _, _, cx| {
+                            m.play_all_from_view();
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
     fn offline_modes(&self, cx: &mut Context<Self>) -> Div {
         use download_library::Mode::*;
         let p = self.palette();
@@ -2318,7 +2879,13 @@ impl Music {
                             format!("{:.1} MB", *bytes as f64 / 1_048_576.)
                         }
                     },
-                    |v| format!("{v:.0}%"),
+                    |v| {
+                        if v >= 100. {
+                            "正在校验文件…".into()
+                        } else {
+                            format!("{v:.0}%")
+                        }
+                    },
                 );
                 let signal = self
                     .download_cancel
@@ -2366,6 +2933,36 @@ impl Music {
                                         },
                                     )),
                                 ),
+                        )
+                        .when(
+                            percent.is_none() && signal == resumable::DownloadSignal::Run,
+                            |d| {
+                                d.child(
+                                    div()
+                                        .id("download-progress-unknown")
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(rgb(p.raised))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(0.25))
+                                                .rounded_full()
+                                                .bg(rgb(p.cyan))
+                                                .with_animation(
+                                                    "download-progress-sweep",
+                                                    Animation::new(Duration::from_millis(1150))
+                                                        .repeat()
+                                                        .with_easing(ease_in_out),
+                                                    |bar, delta| {
+                                                        bar.ml(gpui::relative(delta * 0.75))
+                                                    },
+                                                ),
+                                        ),
+                                )
+                            },
                         )
                         .when_some(percent, |d, v| {
                             d.child(
@@ -2934,31 +3531,71 @@ impl Music {
         Some(self.dialog("更换或编辑歌词", contents, cx))
     }
     pub(super) fn open_detail_download(&mut self, track: Track) {
-        let already = self
-            .downloading
-            .as_ref()
-            .is_some_and(|(item, _, _)| item.same(&track))
-            || self.download_queue.iter().any(|item| item.same(&track))
-            || (track.cid > 0 && self.library.audio_path(&track).is_file());
-        if already {
+        self.open_download_selection(vec![track]);
+    }
+
+    pub(super) fn open_download_selection(&mut self, tracks: Vec<Track>) {
+        let capacity = 200usize.saturating_sub(self.download_queue.len());
+        let tracks = download_library::select_download_jobs(tracks, capacity, |track| {
+            self.can_queue_download(track)
+                && !self
+                    .library
+                    .suspended_downloads
+                    .iter()
+                    .any(|t| t.same(track))
+        });
+        if tracks.is_empty() {
             self.go(7);
             self.set_offline_mode(download_library::Mode::All, None);
-        } else {
-            self.detail_download = Some(track);
+            self.notice = if capacity == 0 {
+                "下载队列已满"
+            } else {
+                "没有新的曲目可加入下载；可在下载库继续暂停任务"
+            }
+            .into();
+            return;
         }
+        self.detail_download_quality = self.library.download_quality.min(music::QUALITY.len() - 1);
+        self.detail_download = Some(tracks);
     }
     fn detail_download_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let track = self.detail_download.as_ref()?;
-        let start = track.clone();
+        let tracks = self.detail_download.as_ref()?;
+        let start = tracks.clone();
+        let summary = if tracks.len() == 1 {
+            tracks[0].title.clone()
+        } else {
+            format!("已选 {} 首歌曲", tracks.len())
+        };
         let p = self.palette();
         Some(
             self.dialog(
                 "下载歌曲",
                 col()
                     .gap_3()
-                    .child(strong(track.title.clone()))
+                    .child(strong(summary))
+                    .child(small("下载音质", p.muted))
+                    .child(
+                        self.setting_choices(
+                            ["自动 · AAC", "流畅", "标准", "高品质"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, label)| {
+                                    self.setting_choice(
+                                        ("detail-download-quality", i),
+                                        label,
+                                        self.detail_download_quality == i,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |m, _, _, cx| {
+                                            m.detail_download_quality = i;
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                        ),
+                    )
                     .child(small(
-                        "保存到离线音乐。完成后可在下载页导出到指定文件夹。",
+                        "下载保留原始 AAC（.m4a），不改在线音质。要 MP3，可在下载页导出时转换。",
                         p.muted,
                     ))
                     .child(
@@ -2978,9 +3615,19 @@ impl Music {
                                     .bg(rgb(p.raised))
                                     .text_color(rgb(p.cyan))
                                     .on_click(cx.listener(move |m, _, _, cx| {
+                                        m.library.download_quality = m.detail_download_quality;
+                                        for track in &start {
+                                            if m.can_queue_download(track) {
+                                                m.library.download_selections.insert(
+                                                    track.media_key(),
+                                                    music::QUALITY[m.detail_download_quality],
+                                                );
+                                            }
+                                        }
+                                        m.save();
                                         m.go(7);
                                         m.set_offline_mode(download_library::Mode::All, None);
-                                        m.download(start.clone());
+                                        m.enqueue_downloads(start.clone());
                                         cx.notify();
                                     })),
                             ),
@@ -3507,6 +4154,12 @@ impl Music {
         if self.tab == SETTINGS {
             Self::visual_fixture_frame(w, "settings");
         }
+        if self.tab == 0 && !self.results.is_empty() {
+            Self::visual_fixture_frame(w, "search-cards");
+        }
+        if self.tab == 7 && !self.list().is_empty() {
+            Self::visual_fixture_frame(w, "offline-audit");
+        }
         if self.tab == 5 && self.account.selected.is_none() {
             Self::visual_fixture_frame(w, "favorites");
         }
@@ -3515,8 +4168,15 @@ impl Music {
         let mut body = col().min_w_0().flex_1().px_6().pb_4().child(self.top(cx));
         let mut stage = col().flex_1().min_h_0().gap_3();
         if self.tab == HOME && self.adding.is_none() {
-            stage = stage.child(self.home(!wide || w.viewport_size().height < px(745.), cx));
-        } else if self.tab != 5 || self.account.selected.is_some() {
+            stage = stage.child(self.home(
+                f32::from(w.viewport_size().width),
+                !wide || w.viewport_size().height < px(745.),
+                cx,
+            ));
+        } else if self.tab != SETTINGS
+            && !matches!(self.tab, 1 | 2 | 7)
+            && (self.tab != 5 || self.account.selected.is_some())
+        {
             let title = if self.tab == 5 && self.account.name.is_empty() {
                 "B 站扫码登录"
             } else if self.tab == SETTINGS {
@@ -3547,7 +4207,7 @@ impl Music {
                         button("batch-download", "下载全部")
                             .bg(rgb(p.raised))
                             .on_click(cx.listener(|m, _, _, cx| {
-                                m.enqueue_downloads(m.list().to_vec());
+                                m.open_download_selection(m.list().to_vec());
                                 cx.notify();
                             })),
                     );
@@ -3572,33 +4232,48 @@ impl Music {
             }
             stage = stage.child(heading);
         }
-        if matches!(self.tab, 1 | 2 | 6) && self.adding.is_none() {
+        if matches!(self.tab, 1 | 2 | 7) && self.adding.is_none() {
             stage = stage.child(
-                row().children(
-                    [
-                        (1, "我喜欢"),
-                        (2, "最近播放"),
-                        (6, "我的歌单"),
-                        (5, "B 站收藏夹"),
-                    ]
-                    .into_iter()
-                    .map(|(i, s)| {
-                        button(("lib-tab", i), s)
-                            .when(i == self.tab, |d| {
-                                d.bg(rgb(p.raised)).text_color(rgb(p.accent))
-                            })
-                            .on_click(cx.listener(move |m, _, _, cx| {
-                                m.go(i);
-                                cx.notify()
-                            }))
-                    }),
-                ),
+                row()
+                    .flex_none()
+                    .gap_5()
+                    .border_b_1()
+                    .border_color(rgb(p.line))
+                    .children(
+                        [(1, "已收藏"), (2, "最近播放"), (7, "下载")]
+                            .into_iter()
+                            .map(|(i, name)| {
+                                button(("lib-tab", i), name)
+                                    .rounded(px(0.))
+                                    .px_1()
+                                    .h(px(41.))
+                                    .text_color(rgb(if i == self.tab { p.ink } else { p.muted }))
+                                    .when(i == self.tab, |d| {
+                                        d.border_b_2().border_color(rgb(p.cyan))
+                                    })
+                                    .on_click(cx.listener(move |m, _, _, cx| {
+                                        m.go(i);
+                                        if i == 7 {
+                                            m.set_offline_mode(download_library::Mode::All, None);
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
             );
         }
         stage = self.toolbar(stage, cx);
+        if matches!(self.tab, 1 | 2) {
+            stage = stage.child(self.library_view_tools(cx));
+        }
         if self.tab == 7 && self.adding.is_none() {
             stage = stage
                 .child(self.offline_modes(cx))
+                .when(
+                    self.offline_mode == download_library::Mode::All
+                        || self.offline_group.is_some(),
+                    |d| d.child(self.library_view_tools(cx)),
+                )
                 .child(self.download_center(cx));
         }
         if self.tab == 6 && self.playlist.is_empty() {
@@ -3614,20 +4289,78 @@ impl Music {
             stage = stage.child(self.offline_group_cards(cx))
         } else if n > 0 {
             let id = self.tab + 10 * (self.list_id + self.search_id + self.folder_id) as usize;
+            let has_more_row = self.tab == 0 && self.more;
             stage = stage.child(
-                col().min_h_0().flex_1().child(self.header(wide)).child(
-                    uniform_list(
-                        ("rows", id),
-                        n,
-                        cx.processor(move |m, r: std::ops::Range<usize>, _, cx| {
-                            r.map(|i| m.track_row(i, wide, cx)).collect()
-                        }),
-                    )
-                    .flex_1(),
-                ),
+                col()
+                    .min_h_0()
+                    .flex_1()
+                    .when(!matches!(self.tab, 0 | 7), |d| d.child(self.header(wide)))
+                    .child(
+                        uniform_list(
+                            ("rows", id),
+                            n + usize::from(has_more_row),
+                            cx.processor(move |m, r: std::ops::Range<usize>, w, cx| {
+                                if has_more_row
+                                    && r.contains(&n)
+                                    && !m.search_loading
+                                    && m.search_status.is_empty()
+                                {
+                                    let expected = (m.search_id, m.page);
+                                    cx.on_next_frame(w, move |m, _, cx| {
+                                        if expected == (m.search_id, m.page)
+                                            && m.search_status.is_empty()
+                                        {
+                                            m.load_more_search();
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                                r.map(|i| {
+                                    if i < n {
+                                        m.track_row(i, wide, cx)
+                                    } else {
+                                        let p = m.palette();
+                                        let text = if m.search_loading {
+                                            "正在加载更多…"
+                                        } else if m.search_status.is_empty() {
+                                            "加载更多"
+                                        } else {
+                                            "重试加载"
+                                        };
+                                        row()
+                                            .w_full()
+                                            .h(px(52.))
+                                            .child(
+                                                small(
+                                                    if m.search_status.is_empty()
+                                                        || m.search_loading
+                                                    {
+                                                        format!("已加载 {} 页", m.page)
+                                                    } else {
+                                                        m.search_status.clone()
+                                                    },
+                                                    p.muted,
+                                                )
+                                                .flex_1(),
+                                            )
+                                            .child(button("search-load-more", text).on_click(
+                                                cx.listener(|m, _, _, cx| {
+                                                    m.load_more_search();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                    }
+                                })
+                                .collect()
+                            }),
+                        )
+                        .flex_1(),
+                    ),
             )
         } else {
-            let msg = if self.tab == 0 && !self.search_status.is_empty() {
+            let msg = if matches!(self.tab, 1 | 2 | 7) && !self.library_query.is_empty() {
+                "此列表没有匹配的歌曲"
+            } else if self.tab == 0 && !self.search_status.is_empty() {
                 self.search_status.as_str()
             } else if matches!(self.tab, 4 | 5) && !self.status.is_empty() {
                 self.status.as_str()
@@ -3746,6 +4479,9 @@ impl Render for Music {
             .key_context("Desktop")
             .track_focus(&self.focus)
             .on_action(cx.listener(|m, _: &Submit, w, cx| {
+                if m.library_filter_open && m.library_filter.focus_handle(cx).is_focused(w) {
+                    return;
+                }
                 if m.tab == 5 && m.account.selected.is_none() {
                     return;
                 }
@@ -3830,9 +4566,11 @@ impl Render for Music {
                 #[cfg(target_os = "macos")]
                 let d = d.child(
                     div().h(px(30.)).flex_none().pl(px(78.)).child(
-                        div().size_full().on_mouse_down(MouseButton::Left, |_, w, _| {
-                            mini_player::drag_main_titlebar(w);
-                        }),
+                        div()
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, |_, w, _| {
+                                mini_player::drag_main_titlebar(w);
+                            }),
                     ),
                 );
                 d

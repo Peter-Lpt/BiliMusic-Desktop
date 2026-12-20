@@ -623,15 +623,15 @@ impl Music {
             )
     }
     pub fn select_playlist(&mut self, key: String) {
-        if let Some(t) = self.adding.take() {
+        if let Some(selected) = self.adding.take() {
             let tracks = self.library.playlists.entry(key.clone()).or_default();
-            if !tracks.iter().any(|x| x.same(&t)) {
-                tracks.push(t);
-                self.notice = format!("已加入「{key}」")
+            let added = crate::music::append_unique_tracks(tracks, selected);
+            self.notice = if added == 0 {
+                "歌单中已有所选曲目".into()
             } else {
-                self.notice = "歌单中已有此曲目".into()
-            }
-            self.save()
+                format!("已加入「{key}」· {added} 首")
+            };
+            self.save();
         } else {
             self.playlist = key;
         }
@@ -653,10 +653,15 @@ impl Music {
     }
     pub fn playlists(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = col().id("playlists").overflow_y_scroll().flex_1().gap_2();
-        if let Some(t) = &self.adding {
+        if let Some(selected) = &self.adding {
+            let summary = if selected.len() == 1 {
+                selected[0].title.clone()
+            } else {
+                format!("已选 {} 首歌曲", selected.len())
+            };
             panel = panel.child(
                 row()
-                    .child(label(format!("加入歌单  ·  {}", t.title)).flex_1())
+                    .child(label(format!("加入歌单  ·  {summary}")).flex_1())
                     .child(
                         button("cancel-add", "取消").on_click(cx.listener(|m, _, _, cx| {
                             m.adding = None;
@@ -869,25 +874,34 @@ impl Music {
         .detach();
     }
 
+    pub(super) fn can_queue_download(&self, track: &Track) -> bool {
+        !self.discarding_downloads.contains(&track.media_key())
+            && !self
+                .downloading
+                .as_ref()
+                .is_some_and(|(t, _, _)| t.same(track))
+            && !self.download_queue.iter().any(|t| t.same(track))
+            && !(track.cid > 0
+                && self.library.downloads.iter().any(|t| t.same(track))
+                && self.library.audio_path(track).is_file())
+    }
+
     pub fn enqueue_downloads(&mut self, tracks: impl IntoIterator<Item = Track>) {
         let mut added = 0;
         for track in tracks {
             if self.download_queue.len() >= 200 {
                 break;
             }
-            if self.discarding_downloads.contains(&track.media_key())
-                || self
-                    .downloading
-                    .as_ref()
-                    .is_some_and(|(t, _, _)| t.same(&track))
-                || self.download_queue.iter().any(|t| t.same(&track))
-                || (track.cid > 0
-                    && self.library.downloads.iter().any(|t| t.same(&track))
-                    && self.library.audio_path(&track).is_file())
-            {
+            if !self.can_queue_download(&track) {
                 continue;
             }
             self.failed_downloads.retain(|(t, _)| !t.same(&track));
+            self.library
+                .download_selections
+                .entry(track.media_key())
+                .or_insert(
+                    music::QUALITY[self.library.download_quality.min(music::QUALITY.len() - 1)],
+                );
             self.download_queue.push_back(track);
             added += 1;
         }
@@ -911,7 +925,11 @@ impl Music {
         let (tx, api, q) = (
             self.tx.clone(),
             self.api.clone(),
-            music::QUALITY[self.library.quality],
+            self.library
+                .download_selections
+                .get(&t.media_key())
+                .copied()
+                .unwrap_or(0),
         );
         let directory = self
             .library
@@ -1081,16 +1099,13 @@ impl Music {
         } else {
             None
         };
-        if folder.is_none() && (self.tab != 0 || self.page == 1 && !self.more) {
+        let Some(folder) = folder else {
             return body;
-        }
-        let (page, more) = if folder.is_some() {
-            (self.account.page, self.account.more)
-        } else {
-            (self.page, self.more)
         };
+        let (page, more) = (self.account.page, self.account.more);
         let mut tools = row();
-        if let Some(id) = folder {
+        {
+            let id = folder;
             let title = self
                 .account
                 .folders
@@ -1128,12 +1143,7 @@ impl Music {
                 button(caption, caption)
                     .bg(rgb(self.palette().raised))
                     .on_click(cx.listener(move |m, _, _, cx| {
-                        if let Some(id) = folder {
-                            m.folder(id, target)
-                        } else {
-                            m.page = target;
-                            m.load_page(m.query.clone(), false)
-                        }
+                        m.folder(folder, target);
                         cx.notify()
                     })),
             )
@@ -1263,47 +1273,5 @@ impl Music {
                 format!("将在 {minutes} 分钟后暂停")
             };
         }
-    }
-
-    pub fn options(&self, cx: &mut Context<Self>) -> Div {
-        col()
-            .gap_1()
-            .child(
-                button("speed", format!("倍速  ·  {}×", SPEED[self.library.speed])).on_click(
-                    cx.listener(|m, _, _, cx| {
-                        m.set_playback_speed((m.library.speed + 1) % SPEED.len());
-                        cx.notify()
-                    }),
-                ),
-            )
-            .child(
-                button(
-                    "captions",
-                    if self.captions {
-                        "字幕  ·  开"
-                    } else {
-                        "字幕  ·  关"
-                    },
-                )
-                .on_click(cx.listener(|m, _, _, cx| {
-                    m.captions = !m.captions;
-                    m.load_captions();
-                    cx.notify()
-                })),
-            )
-            .child(
-                button(
-                    "sleep",
-                    if self.sleep == 0 {
-                        "定时关闭".into()
-                    } else {
-                        format!("定时  ·  {} 分钟", MINUTES[self.sleep])
-                    },
-                )
-                .on_click(cx.listener(|m, _, _, cx| {
-                    m.set_sleep_option((m.sleep + 1) % MINUTES.len());
-                    cx.notify()
-                })),
-            )
     }
 }
