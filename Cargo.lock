@@ -497,6 +497,7 @@ dependencies = [
  "anyhow",
  "axum",
  "cc",
+ "embed-resource",
  "flate2",
  "futures-util",
  "gpui",

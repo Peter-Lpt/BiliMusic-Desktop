@@ -8,7 +8,7 @@ root=$(mktemp -d "${TMPDIR:-/tmp}/bilimusic-parity.XXXXXX")
 data="$root/Library/Application Support/BiliMusic-GPUI"
 mkdir -p "$data/Audio" "$root/export"
 python3 - "$data" "$root" "${1:-}" <<'PY'
-import json, sys, wave
+import json, os, sys, wave
 from pathlib import Path
 data, root = map(Path, sys.argv[1:3])
 first = dict(bv='SMOKEMAC', cid=1, title='离线验收曲目', artist='测试音频', cover='', seconds=24)
@@ -20,7 +20,7 @@ if sys.argv[3] == '--fixture-view=lyrics':
     lines += [dict(timeMs=11000+i*500,endTimeMs=11500+i*500,text='播放页滚动裁切验证：第 ' + str(i+3) + ' 行')
               for i in range(26)]
 (data / 'library.json').write_text(json.dumps(dict(queue=[first, second], downloads=[first, second, missing],
-  playlists={'离线文件验收歌单':[first, second]}, volume=0,
+  light=os.getenv("BM_FIXTURE_LIGHT") == "1", playlists={'离线文件验收歌单':[first, second]}, volume=0,
   floating_lyrics_enabled=(sys.argv[3] == '--fixture-view=floating-entry'), lyrics={'SMOKEMAC:1':lines}), ensure_ascii=False))
 (root / 'test.lrc').write_text('[00:00.00]本地导入第一行\n[00:09.00]本地导入第二行', encoding='utf-8')
 with wave.open(str(root / 'test.wav'), 'wb') as f:

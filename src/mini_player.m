@@ -72,6 +72,7 @@ static void showCurrentPresentation(void) {
 void bm_mini_register_main(void *view) {
     if (!view) return;
     mainWindow=[(__bridge NSView *)view window];
+    if (@available(macOS 11.0, *)) mainWindow.titlebarSeparatorStyle=NSTitlebarSeparatorStyleNone;
     bm_install_music_status(showCurrentPresentation);
     if (!activationObserver) {
         activationObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
@@ -81,6 +82,43 @@ void bm_mini_register_main(void *view) {
         }];
     }
 }
+void bm_main_titlebar_drag(void *view) {
+    NSWindow *window=[(__bridge NSView *)view window];
+    NSEvent *event=NSApp.currentEvent;
+    if (!window || window!=mainWindow || event.window!=window || event.type!=NSEventTypeLeftMouseDown
+        || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    if (event.clickCount==2) {
+        NSString *action=[NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+        if ([action isEqualToString:@"Minimize"]) [window miniaturize:nil];
+        else if (!action || [action isEqualToString:@"Maximize"] || [action isEqualToString:@"Zoom"])
+            [window zoom:nil];
+        return;
+    }
+    [window performWindowDragWithEvent:event];
+}
+
+void bm_immersive_fixture_window(void *view);
+void bm_main_titlebar_fixture(void *view) {
+    if (!getenv("BM_ISOLATED_FIXTURE") || !view) return;
+    NSView *native=(__bridge NSView *)view;
+    NSWindow *window=native.window;
+    BOOL buttons=YES;
+    for (NSNumber *type in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
+        NSButton *button=[window standardWindowButton:type.unsignedIntegerValue];
+        NSRect rect=[native convertRect:button.bounds fromView:button];
+        double top=native.isFlipped ? NSMinY(rect) : NSHeight(native.bounds)-NSMaxY(rect);
+        buttons=buttons && button && !button.hidden && button.enabled
+          && NSMaxX(rect)<78 && top>=0 && top+NSHeight(rect)<=30;
+    }
+    BOOL transparent=window.titlebarAppearsTransparent && window.titleVisibility==NSWindowTitleHidden
+        && (window.styleMask & NSWindowStyleMaskFullSizeContentView)
+        && fabs(NSHeight(native.bounds)-NSHeight(window.frame))<1;
+    BOOL separator=YES;
+    if (@available(macOS 11.0, *)) separator=window.titlebarSeparatorStyle==NSTitlebarSeparatorStyleNone;
+    fprintf(stderr,"fixture titlebar: transparent=%d traffic=%d separator_hidden=%d\n",transparent,buttons,separator);
+    bm_immersive_fixture_window(view);
+}
+
 void bm_immersive_fixture_window(void *view) {
     if (!view || !getenv("BM_ISOLATED_FIXTURE")) return;
     NSWindow *window=[(__bridge NSView *)view window];

@@ -136,7 +136,7 @@ pub(super) fn nearest_cue(lines: &[SubtitleLine], ms: u64, offset: i64) -> usize
     })
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", windows))]
 pub(super) fn floating_cue_text(lines: &[SubtitleLine], ms: u64, offset: i64) -> (&str, &str) {
     let active = active_cue(lines, ms, offset);
     let upcoming = active.map(|i| i + 1).unwrap_or_else(|| {
@@ -295,7 +295,9 @@ impl Music {
         {
             self.set_floating_lyrics(!visible(), cx);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        self.set_floating_lyrics(!windows_lyrics::enabled(), cx);
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = cx;
     }
     #[cfg(target_os = "macos")]
@@ -323,6 +325,32 @@ impl Music {
         self.update_lyric_panel(cx);
         cx.notify();
     }
+    #[cfg(windows)]
+    pub(super) fn set_floating_lyrics(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Err(error) = windows_lyrics::enable(open) {
+            self.notice = format!("无法开启悬浮歌词：{error}");
+            cx.notify();
+            return;
+        }
+        self.lyric_panel_open = open;
+        if open
+            && self
+                .queue
+                .get(self.index)
+                .is_some_and(|track| !self.library.lyrics.contains_key(&track.media_key()))
+            && !self.captions
+        {
+            self.captions = true;
+            self.load_captions();
+        }
+        if self.library.floating_lyrics_enabled != open {
+            self.library.floating_lyrics_enabled = open;
+            self.save();
+        }
+        self.update_lyric_panel(cx);
+        cx.notify();
+    }
+
     #[cfg(target_os = "macos")]
     fn apply_floating_colors(&self) {
         let colors = self.library.floating_colors.valid();
@@ -411,7 +439,47 @@ impl Music {
             let next = std::ffi::CString::new(next.replace('\0', "")).expect("nul filtered");
             unsafe { bm_lyrics_panel_text(current.as_ptr(), next.as_ptr()) };
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let open = windows_lyrics::enabled();
+            if self.lyric_panel_open != open {
+                self.lyric_panel_open = open;
+                if self.library.floating_lyrics_enabled != open {
+                    self.library.floating_lyrics_enabled = open;
+                    self.save();
+                }
+                cx.notify();
+            }
+            if !open {
+                return;
+            }
+            let actions = windows_lyrics::take_actions();
+            if actions & windows_lyrics::PREVIOUS != 0 {
+                self.step(false);
+            }
+            if actions & windows_lyrics::NEXT != 0 {
+                self.step(true);
+            }
+            if actions & windows_lyrics::PLAY_PAUSE != 0 {
+                self.toggle_play();
+            }
+            if actions != 0 {
+                cx.notify();
+            }
+            let (current, following) = self.queue.get(self.index).map_or(("", ""), |track| {
+                let ms = (self.player.seconds.max(self.resume) * 1000.) as u64;
+                floating_cue_text(self.lyrics_source(track), ms, self.lyric_offset(track))
+            });
+            let colors = self.library.floating_colors.valid();
+            windows_lyrics::update(
+                current,
+                following,
+                self.active(),
+                colors.sung,
+                colors.unsung,
+            );
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = cx;
     }
 }

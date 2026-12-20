@@ -1,0 +1,5 @@
+// Reuse the project's original geometric app icon for Explorer and the HWND.
+101 ICON "assets/bilimusic.ico"
+// Per-monitor DPI and Common Controls 6 for native shell and window behavior.
+#define RT_MANIFEST 24
+1 RT_MANIFEST "assets/windows-app.manifest"

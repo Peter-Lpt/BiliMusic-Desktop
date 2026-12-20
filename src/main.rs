@@ -15,6 +15,10 @@ mod player;
 #[path = "windows_player.rs"]
 mod player;
 mod resumable;
+#[cfg(windows)]
+mod windows_shell;
+#[cfg(windows)]
+mod windows_lyrics;
 mod stream;
 use bili_music::bili::BilibiliProvider;
 use gpui::prelude::*;
@@ -100,6 +104,8 @@ struct Music {
     stop_after_current: bool,
     system_light: bool,
     settings_expanded: [bool; 8],
+    #[cfg(windows)]
+    windows_mini: windows_mini::MiniMode,
     diagnostic_open: bool,
     diagnostic_copied: bool,
     diagnostic_engine: i32,
@@ -451,6 +457,16 @@ impl Music {
         }
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.take_menu_bar_commands(cx) {
+            return;
+        }
+        #[cfg(windows)]
+        if windows_shell::take_quit_request() {
+            self.save();
+            cx.quit();
+            return;
+        }
         self.maybe_refresh_linked_folder();
         self.load_current_chapters();
         if self
@@ -1018,7 +1034,10 @@ impl Music {
         }
         self.update_lyric_panel(cx);
         #[cfg(target_os = "macos")]
-        self.update_mini_player(cx);
+        {
+            self.update_mini_player(cx);
+            self.update_menu_bar();
+        }
     }
     fn cover(&mut self, url: &str, side: f32) -> Div {
         let d = div()
@@ -1128,6 +1147,8 @@ actions!(
 mod desktop;
 mod diagnostics;
 mod shortcuts;
+#[cfg(windows)]
+mod windows_mini;
 fn main() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let handle = runtime.handle().clone();
@@ -1152,6 +1173,12 @@ fn main() {
         let main_window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                #[cfg(target_os = "macos")]
+                titlebar: Some(TitlebarOptions {
+                    title: Some("BiliMusic".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 window_min_size: Some(size(px(860.), px(560.))),
                 ..Default::default()
             },
@@ -1221,6 +1248,8 @@ fn main() {
                             WindowAppearance::Light | WindowAppearance::VibrantLight
                         ),
                         settings_expanded: [false; 8],
+                        #[cfg(windows)]
+                        windows_mini: Default::default(),
                         diagnostic_open: false,
                         diagnostic_copied: false,
                         diagnostic_engine: 0,
@@ -1444,7 +1473,7 @@ fn main() {
                             && !std::env::args().any(|arg| arg == "--no-launch-playback");
                         app.login(true);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if account::fixture_view().is_none()
                         && (app.library.floating_lyrics_enabled
                             || std::env::args().any(|arg| arg == "--show-floating-lyrics"))
@@ -1469,6 +1498,9 @@ fn main() {
             let fixture = account::fixture_view();
             if fixture.as_deref() == Some("system-icons") {
                 window.on_next_frame(|_, _| mini_player::check_system_icons_fixture());
+            }
+            if fixture.as_deref() == Some("titlebar") {
+                window.on_next_frame(|window, _| mini_player::report_titlebar_fixture(window));
             }
             if fixture.as_deref() == Some("mini-player")
                 || fixture.is_none() && std::env::args().any(|arg| arg == "--show-mini-player")

@@ -929,7 +929,10 @@ impl Music {
     }
 }
 impl Music {
-    fn slider(&self, volume: bool, ratio: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn slider(&self, volume: bool, ratio: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.slider_style(volume, ratio, false, cx)
+    }
+    pub(super) fn slider_style(&self, volume: bool, ratio: f32, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let measure = bounds.clone();
         let set = move |m: &mut Music, x: Pixels, save: bool, cx: &mut Context<Self>| {
@@ -978,7 +981,7 @@ impl Music {
             .child(
                 div()
                     .w_full()
-                    .h(px(3.))
+                    .h(px(if compact { 2. } else { 3. }))
                     .rounded_full()
                     .bg(rgb(if self.light() { 0xc9d8df } else { 0x324854 }))
                     .child(
@@ -988,15 +991,15 @@ impl Music {
                             .h_full()
                             .bg(rgb(p.cyan))
                             .rounded_full()
-                            .child(
+                            .when(!compact || ratio > 0., |d| d.child(
                                 div()
                                     .absolute()
-                                    .right(px(-5.))
-                                    .top(px(-3.5))
+                                    .right(px(if compact { -2.5 } else { -5. }))
+                                    .top(px(if compact { -1.5 } else { -3.5 }))
                                     .rounded_full()
-                                    .size(px(10.))
+                                    .size(px(if compact { 5. } else { 10. }))
                                     .bg(rgb(p.cyan)),
-                            ),
+                            )),
                     ),
             )
             .on_mouse_down(
@@ -1227,7 +1230,7 @@ impl Music {
             .flex_1()
             .justify_end()
             .gap_1()
-            .when(cfg!(target_os = "macos"), |d| {
+            .when(cfg!(any(target_os = "macos", windows)), |d| {
                 d.child(self.float_lyric_buttons(!immersive, cx))
             })
             .when(immersive, |d| {
@@ -2563,8 +2566,14 @@ impl Music {
                     ))
                 })
                 .tooltip(|_, cx| {
-                    cx.new(|_| playback_detail::Tip("桌面悬浮歌词 · ⌘⇧L"))
-                        .into()
+                    cx.new(|_| {
+                        playback_detail::Tip(if cfg!(target_os = "macos") {
+                            "桌面悬浮歌词 · ⌘⇧L"
+                        } else {
+                            "桌面悬浮歌词"
+                        })
+                    })
+                    .into()
                 })
                 .on_click(cx.listener(|m, _, _, cx| m.floating_lyrics(cx))),
         )
@@ -3060,16 +3069,18 @@ impl Music {
                                 })),
                         )
                     });
-                    let d = d.when(cfg!(target_os = "macos"), |d| {
+                    let d = d.when(cfg!(any(target_os = "macos", windows)), |d| {
                         d.child(
                             tool("mini-player", "mini-player", p.muted)
                                 .tooltip(|_, cx| {
                                     cx.new(|_| playback_detail::Tip("迷你播放器 · 置顶悬浮"))
                                         .into()
                                 })
-                                .on_click(cx.listener(|m, _, _, cx| {
+                                .on_click(cx.listener(|m, _, _w, cx| {
                                     #[cfg(target_os = "macos")]
                                     m.toggle_mini_player(cx);
+                                    #[cfg(windows)]
+                                    m.toggle_windows_mini(_w, cx);
                                 })),
                         )
                     });
@@ -3680,7 +3691,13 @@ impl Music {
 }
 impl Render for Music {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        windows_shell::refresh(w, self.light());
         let p = self.palette();
+        #[cfg(windows)]
+        if self.windows_mini_view_active(w, cx) {
+            return self.windows_mini_view(w, cx);
+        }
         let mut main = div().relative().flex().flex_1().min_h_0().overflow_hidden();
         if self.tab == DETAIL {
             main = main.child(self.detail(w, cx));
@@ -3808,6 +3825,17 @@ impl Render for Music {
                             .opacity(if self.light() { 0.27 } else { 0.32 }),
                     ),
                 )
+            })
+            .when(cfg!(target_os = "macos"), |d| {
+                #[cfg(target_os = "macos")]
+                let d = d.child(
+                    div().h(px(30.)).flex_none().pl(px(78.)).child(
+                        div().size_full().on_mouse_down(MouseButton::Left, |_, w, _| {
+                            mini_player::drag_main_titlebar(w);
+                        }),
+                    ),
+                );
+                d
             })
             .child(main)
             .child(self.bar(cx));

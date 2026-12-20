@@ -23,6 +23,7 @@ pub struct Player {
     pub duration: f64,
     pub paused: bool,
     pub started: bool,
+    held: bool,
 }
 impl Player {
     pub fn loaded(&self) -> bool {
@@ -55,12 +56,13 @@ impl Player {
             }),
         )?;
         p.SetSource(&MediaSource::CreateFromUri(&Uri::CreateUri(&url.into())?)?)?;
-        if !self.paused {
+        if !self.paused && !self.held {
             p.Play()?;
         }
         Ok(p)
     }
-    pub fn open(&mut self, s: Stream) {
+    pub fn open(&mut self, s: Stream, hold: bool) {
+        self.held = hold;
         self.state = Arc::default();
         match self.create(&s.url) {
             Ok(p) => self.inner = Some(p),
@@ -79,11 +81,31 @@ impl Player {
         self.seconds = 0.;
         self.duration = 0.;
         self.paused = false;
+        self.held = false;
     }
     pub fn toggle(&mut self) {
         self.paused = !self.paused;
         if let Some(p) = &self.inner {
-            let _ = if self.paused { p.Pause() } else { p.Play() };
+            let _ = if self.paused || self.held {
+                p.Pause()
+            } else {
+                p.Play()
+            };
+        }
+    }
+    pub fn toggle_with_hold(&mut self, hold: bool) {
+        if hold {
+            self.paused = !self.paused;
+        } else {
+            self.toggle();
+        }
+    }
+    pub fn release_start_hold(&mut self) {
+        if self.held {
+            self.held = false;
+            if let Some(p) = &self.inner {
+                let _ = if self.paused { p.Pause() } else { p.Play() };
+            }
         }
     }
     pub fn volume(&mut self, v: f32) {

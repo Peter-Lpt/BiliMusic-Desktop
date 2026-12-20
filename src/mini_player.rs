@@ -10,6 +10,8 @@ pub(super) struct MiniState {
     artwork: Option<u64>,
     fixture: usize,
     fixture_zero_polls: u8,
+    status_fixture: u8,
+    status_info: Option<(String, bool, bool, bool)>,
     seek_preview: Option<(u64, f64)>,
 }
 
@@ -25,6 +27,23 @@ pub(super) fn register_main_window(window: &Window) {
         unsafe { bm_mini_register_main(handle.ns_view.as_ptr()) };
     }
 }
+fn with_native_view(window: &Window, action: unsafe extern "C" fn(*mut std::ffi::c_void)) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        unsafe { action(handle.ns_view.as_ptr()) };
+    }
+}
+
+pub(super) fn drag_main_titlebar(window: &Window) {
+    with_native_view(window, bm_main_titlebar_drag);
+}
+
+pub(super) fn report_titlebar_fixture(window: &Window) {
+    with_native_view(window, bm_main_titlebar_fixture);
+}
+
 pub(super) fn report_immersive_fixture_window(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = HasWindowHandle::window_handle(window)
@@ -45,6 +64,60 @@ pub(super) fn reopen_main_window() {
 }
 
 impl Music {
+    pub(super) fn take_menu_bar_commands(&mut self, cx: &mut Context<Self>) -> bool {
+        loop {
+            match unsafe { bm_music_status_take() } {
+                0 => return false,
+                1 if self.queue.len() > 1 => self.step(false),
+                2 if !self.queue.is_empty() => self.toggle_play(),
+                3 if self.queue.len() > 1 => self.step(true),
+                4 => {
+                    self.save();
+                    if account::fixture_view().as_deref() == Some("menu-bar-playback") {
+                        assert_eq!(self.mini_state.status_fixture, 5);
+                        eprintln!("fixture menu bar: native_quit=true checkpoint_saved=true");
+                    }
+                    cx.quit();
+                    return true;
+                }
+                _ => continue,
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn update_menu_bar(&mut self) {
+        let track = self.queue.get(self.index);
+        let label = track.map_or_else(String::new, |track| {
+            status_label(&track.title, &track.artist)
+        });
+        let state = (label, track.is_some(), self.queue.len() > 1, self.active());
+        if self.mini_state.status_info.as_ref() != Some(&state) {
+            let (label, ready, step, active) = &state;
+            unsafe { bm_music_status_update(text(label).as_ptr(), *ready as i32, *step as i32, *active as i32) };
+            self.mini_state.status_info = Some(state);
+        }
+        if account::fixture_view().as_deref() == Some("menu-bar-playback") {
+            let stage = self.mini_state.status_fixture;
+            if let Some((command, expected, playing)) = match stage {
+                0 if !self.pending && !self.player.loaded() => Some((2, "离线验收曲目", false)),
+                1 if self.player.loaded() && self.active() => Some((2, "离线验收曲目", true)),
+                2 if self.player.loaded() && self.player.paused => Some((3, "离线验收曲目", false)),
+                3 if self.player.loaded() && !self.pending && self.index == 1 =>
+                    Some((1, "待移除离线曲目", self.active())),
+                4 if self.player.loaded() && !self.pending && self.index == 0 =>
+                    Some((4, "离线验收曲目", self.active())),
+                _ => None,
+            } {
+                let expected = text(expected);
+                assert_eq!(unsafe { bm_music_status_fixture_choose(command, expected.as_ptr(), playing as i32) },
+                    1, "native menu item stage {stage}");
+                self.mini_state.status_fixture += 1;
+                eprintln!("fixture menu bar: action={command} stage={stage}");
+            }
+        }
+    }
+
     pub(super) fn toggle_mini_player(&mut self, cx: &mut Context<Self>) {
         unsafe { bm_mini_toggle() };
         self.mini_state.queue = None;
@@ -290,9 +363,47 @@ impl Music {
     }
 }
 
+fn status_label(title: &str, artist: &str) -> String {
+    let combined = if artist.trim().is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} · {artist}")
+    };
+    let line = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars().filter(|&c| c != '\0');
+    let mut width = 0;
+    let mut label = String::new();
+    for c in chars.by_ref() {
+        let cell = if c.is_ascii() { 1 } else { 2 };
+        if width + cell > 36 {
+            label.push('…');
+            break;
+        }
+        label.push(c);
+        width += cell;
+    }
+    label
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::status_label;
+    #[test]
+    fn menu_bar_labels_are_single_line_and_bounded() {
+        assert_eq!(status_label("歌\n曲", "歌手"), "歌 曲 · 歌手");
+        assert_eq!(status_label(&"歌".repeat(24), ""), format!("{}…", "歌".repeat(18)));
+        assert_eq!(status_label("Title", ""), "Title");
+    }
+}
+
 unsafe extern "C" {
+    fn bm_music_status_update(label: *const c_char, enabled: i32, step: i32, active: i32);
+    fn bm_music_status_take() -> i32;
+    fn bm_music_status_fixture_choose(command: i32, title: *const c_char, active: i32) -> i32;
     fn bm_mini_toggle();
     fn bm_mini_register_main(view: *mut std::ffi::c_void);
+    fn bm_main_titlebar_drag(view: *mut std::ffi::c_void);
+    fn bm_main_titlebar_fixture(view: *mut std::ffi::c_void);
     fn bm_mini_reopen_main();
     fn bm_system_icons_fixture() -> i32;
     fn bm_immersive_fixture_window(view: *mut std::ffi::c_void);
