@@ -6,7 +6,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::ScreenToClient,
+        Graphics::{
+            Dwm::{
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND,
+                DWM_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+            },
+            Gdi::{CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn},
+        },
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::GetCapture,
@@ -84,6 +90,52 @@ fn compact_error() -> Error {
     Error::from(HRESULT(0x80004005_u32 as i32))
 }
 
+fn round_corners(hwnd: HWND) -> Result<()> {
+    let preference = DWMWCP_ROUND;
+    let native = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&preference).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    }
+    .is_ok();
+    if native {
+        unsafe {
+            let _ = SetWindowRgn(hwnd, None, true);
+        }
+        return Ok(());
+    }
+    // Windows 10 lacks the DWM corner preference; clip with a rounded region instead.
+    let (width, height) = pixels(hwnd);
+    let radius = (10. * logical_scale(hwnd)).round() as i32;
+    let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2) };
+    if region.0.is_null() {
+        return Err(compact_error());
+    }
+    if unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0 {
+        unsafe {
+            let _ = DeleteObject(region.into());
+        }
+        return Err(compact_error());
+    }
+    Ok(())
+}
+
+fn reset_corners(hwnd: HWND) {
+    let preference = DWMWCP_DEFAULT;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&preference).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = SetWindowRgn(hwnd, None, true);
+    }
+}
+
 pub(super) fn compact(hwnd: HWND) -> bool {
     let mut client = RECT::default();
     let (width, height) = pixels(hwnd);
@@ -124,7 +176,7 @@ fn trace(hwnd: HWND, action: &str) {
 
 pub(super) fn repair(hwnd: HWND) -> Result<()> {
     if compact(hwnd) {
-        return Ok(());
+        return round_corners(hwnd);
     }
     let (width, height) = pixels(hwnd);
     unsafe {
@@ -144,13 +196,14 @@ pub(super) fn repair(hwnd: HWND) -> Result<()> {
     }
     trace(hwnd, "frame");
     if compact(hwnd) {
-        Ok(())
+        round_corners(hwnd)
     } else {
         Err(compact_error())
     }
 }
 
 pub(super) fn restore(hwnd: HWND, main: MainPlacement) -> Result<()> {
+    reset_corners(hwnd);
     unsafe {
         let _ = RemoveWindowSubclass(hwnd, Some(mini_proc), SUBCLASS_ID);
         SetWindowLongW(hwnd, GWL_STYLE, main.style);

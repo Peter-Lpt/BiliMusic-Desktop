@@ -241,6 +241,7 @@ impl Music {
                     .absolute()
                     .left(px(282.))
                     .top(px(13.))
+                    .gap(px(0.))
                     .child(
                         button(
                             "win-mini-favorite",
